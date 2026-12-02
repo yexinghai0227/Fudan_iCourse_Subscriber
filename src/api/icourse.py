@@ -139,7 +139,17 @@ class ICourseClient:
 
         # Parse the nested sub_list: {year: {month: {day: [items]}}}
         lectures = []
-        sub_list = course_data.get("sub_list", {})
+        sub_list = course_data.get("sub_list")
+        # The API serializes an empty PHP collection as [] (and sometimes
+        # null), but uses a date-keyed object when lectures are available.
+        # An empty course is a valid result, not a failed subscription check.
+        if sub_list is None or sub_list == []:
+            sub_list = {}
+        if not isinstance(sub_list, dict):
+            raise RuntimeError(
+                f"Invalid sub_list format for course {course_id}: "
+                f"{type(sub_list).__name__}"
+            )
         for year, months in sub_list.items():
             for month, days in months.items():
                 for day, items in days.items():
