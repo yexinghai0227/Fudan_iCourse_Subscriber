@@ -142,6 +142,7 @@ function _deriveState(row) {
   // appears later).  Render it as a gray informational badge, not a red
   // failure.
   if (row.error_stage === "no_video") return "novideo";
+  if (row.error_stage === "media_pending") return "waiting";
   if (row.error_stage) return "failed";
   if (row.summary && row.processed_at) return "ready";
   // Processed, no summary, no error = a lecture the backend permanently

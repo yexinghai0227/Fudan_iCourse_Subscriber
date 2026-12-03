@@ -209,7 +209,7 @@ class Database:
         query = (
             "SELECT * FROM lectures"
             " WHERE processed_at IS NULL"
-            "   AND (error_count IS NULL OR error_count < ?)"
+            "   AND (error_stage = 'media_pending' OR error_count IS NULL OR error_count < ?)"
         )
         params: tuple = (max_errors,)
         if course_id:

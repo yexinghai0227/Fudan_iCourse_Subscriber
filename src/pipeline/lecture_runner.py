@@ -293,61 +293,60 @@ class LectureRunner:
                     f"to ASR: {type(e).__name__}: {e}"
                 )
 
-        # Pull the audio handle.  ``schedule`` is idempotent — usually the
-        # previous lecture already kicked it off (Phase C), but for the
-        # first lecture in the batch we still need to fire it ourselves.
+        return self._transcribe_audio(existing, course_id, sub_id)
+
+    def _transcribe_audio(self, existing: dict | None, course_id: str,
+                          sub_id: str) -> tuple[Optional[str], Optional[list]]:
+        """Retry temporary media failures without ever saving partial text.
+
+        Each retry releases the old handle and re-fetches a signed URL.
+        Still-incomplete recordings stay pending for later daily checks;
+        unexpected ASR/programming errors remain hard failures.
+        """
         downloader = self._scheduler.audio_downloader
-        downloader.schedule(self._client, course_id, sub_id)
-        try:
-            handle = downloader.get(sub_id, timeout=120)
-        except TimeoutError as e:
-            self._reporter.info(f"    [SKIP] {e}")
-            self._db.update_error(sub_id, "transcribe", str(e))
-            return None, None
-        if handle is None:
-            # AudioDownloader returns None when get_video_url() returned
-            # None — i.e. the lecture has no playable video.  Record an
-            # error so the lecture is retried (the video may appear later)
-            # but abandoned after max_errors instead of every day forever.
-            # The "no_video" stage is a contract with the frontend, which
-            # renders it as a gray "无视频" hint instead of a red failure.
-            self._reporter.lecture_skip_no_video(
-                existing.get("sub_title", sub_id) if existing else sub_id
-            )
-            self._db.update_error(sub_id, "no_video", "no playable video URL")
-            return None, None
-
-        try:
-            transcript, segments = self._transcriber.transcribe_tail(
-                handle.path, handle.process, handle.stderr_chunks,
-            )
-        except NoAudioStreamError as e:
-            self._reporter.info(f"    [SKIP] Video-only (no audio stream): {e}")
-            self._db.update_error(sub_id, "transcribe", str(e))
-            self._db.mark_processed(sub_id)
-            self._release_audio(sub_id)
-            return None, None
-        except IncompleteAudioError as e:
-            # Truncated download (ffmpeg may even exit 0 on a server-side
-            # cut).  Don't persist the partial transcript — it would
-            # short-circuit the retry — just record the error so the
-            # lecture is retried up to max_errors times.
-            self._reporter.info(
-                f"    [SKIP] Incomplete audio, will retry next run: {e}"
-            )
-            self._db.update_error(sub_id, "transcribe", str(e))
-            self._release_audio(sub_id)
-            return None, None
-        except Exception as e:
-            self._reporter.info(
-                f"    [FAIL] Transcription error: {type(e).__name__}: {e}"
-            )
-            self._db.update_error(sub_id, "transcribe", str(e))
-            self._release_audio(sub_id)
-            raise
-
-        self._db.update_transcript(sub_id, transcript)
-        return transcript, segments
+        for attempt in range(2):
+            downloader.schedule(self._client, course_id, sub_id)
+            try:
+                handle = downloader.get(sub_id, timeout=120)
+                if handle is None:
+                    self._reporter.lecture_skip_no_video(
+                        existing.get("sub_title", sub_id) if existing else sub_id
+                    )
+                    self._db.update_error(sub_id, "no_video", "no playable video URL")
+                    self._release_audio(sub_id)
+                    return None, None
+                transcript, segments = self._transcriber.transcribe_tail(
+                    handle.path, handle.process, handle.stderr_chunks,
+                )
+            except NoAudioStreamError as e:
+                self._reporter.info(f"    [SKIP] Video-only (no audio stream): {e}")
+                self._db.update_error(sub_id, "transcribe", str(e))
+                self._db.mark_processed(sub_id)
+                self._release_audio(sub_id)
+                return None, None
+            except (IncompleteAudioError, TimeoutError) as e:
+                self._release_audio(sub_id)
+                if attempt == 0:
+                    self._reporter.info(
+                        f"    [Retry] Media download incomplete or timed out; "
+                        f"fetching a fresh URL (attempt 2/2): {e}"
+                    )
+                    continue
+                self._reporter.info(
+                    f"    [Pending] Recording not ready or download interrupted; "
+                    f"will retry next run: {e}"
+                )
+                self._db.update_error(sub_id, "media_pending", str(e))
+                return None, None
+            except Exception as e:
+                self._reporter.info(
+                    f"    [FAIL] Transcription error: {type(e).__name__}: {e}"
+                )
+                self._db.update_error(sub_id, "transcribe", str(e))
+                self._release_audio(sub_id)
+                raise
+            self._db.update_transcript(sub_id, transcript)
+            return transcript, segments
 
     def _summarize(self, sub_id: str, course_title: str, transcript: str,
                    transcript_segments: list[dict] | None) -> Optional[str]:
