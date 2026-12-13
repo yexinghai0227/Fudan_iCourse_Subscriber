@@ -544,6 +544,10 @@ class Transcriber:
         self._last_segments = segments
         return transcript, segments
 
+    @property
+    def duration_seconds(self) -> float:
+        return self._last_duration
+
     def _check_completeness(self, transcript: str,
                             segments: list[dict]) -> None:
         """Raise IncompleteAudioError when we received <90 % of the media.

@@ -17,7 +17,7 @@ from src.runtime.scheduler import AudioDownloader
 
 
 def select_course(selector, raw_ids):
-    match = re.fullmatch(r"audio2:([1-9][0-9]{0,3})", selector)
+    match = re.fullmatch(r"audio2:([1-9][0-9]{0,3})(?::repair)?", selector)
     if not match:
         raise ValueError("Use audio2:1, audio2:2, ... in Single Run")
     ids = [s.strip() for s in re.split(r"[,，\r\n]+", raw_ids.strip())]
@@ -65,6 +65,12 @@ def render_markdown(title, rows, notes, gaps):
     return "\n\n".join(parts + body) + "\n"
 
 
+def sparse_speech(text, duration):
+    # Silence warnings inserted by the transcriber are not recognized speech.
+    speech = re.sub(r"\[注意：从 [^\]]*?未检测到语音[^\]]*\]", "", text)
+    return duration >= 1800 and sum(c.isalnum() for c in speech) < 300
+
+
 def transcribe(client, course, sid, downloader, asr):
     """Refresh the stream on retry. Never send partial or empty text to the model."""
     for attempt in range(2):
@@ -78,6 +84,9 @@ def transcribe(client, course, sid, downloader, asr):
             text, _ = asr.transcribe_tail(handle.path, handle.process, handle.stderr_chunks)
             if not text.strip():
                 return None, "未识别到语音"
+            if sparse_speech(text, asr.duration_seconds):
+                print("[Audio2] Too little speech for a long recording. Skipping AI.")
+                return None, "录音中可识别的语音过少"
             return text, None
         except NoAudioStreamError:
             return None, "录播没有音轨"
@@ -88,34 +97,44 @@ def transcribe(client, course, sid, downloader, asr):
             downloader.release(sid)
 
 
-def export_course(client, course, cache, downloader, asr, model, mail, check_session):
+def export_course(client, course, cache, downloader, asr, model, mail, check_session,
+                  *, repair=False):
     detail = client.get_course_detail(course)
     title = " ".join((detail.get("title") or "课程").split())
     rows = ordered_lectures(detail["lectures"])
     gaps, errors = {}, 0
     for i, row in enumerate(rows, 1):
         sid = row["sub_id"]
-        if sid in cache.notes:
+        previous = cache.notes.get(sid)
+        if previous and not (repair and len(previous.strip()) <= 50):
             continue
         if not row["has_playback"]:
-            gaps[sid] = "暂无回放"
+            if not previous:
+                gaps[sid] = "暂无回放"
             continue
         print(f"[Audio2] Processing lecture {i}/{len(rows)}")
         check_session(client)
         try:
             text, reason = transcribe(client, course, sid, downloader, asr)
             if not text:
-                gaps[sid] = reason
+                if not previous:
+                    gaps[sid] = reason
+                else:
+                    print(f"[Audio2] Lecture {i}: no improvement, kept original.")
                 continue
             summary, _ = model.summarize(title, text)
             if not summary.strip():
                 raise ValueError("Empty note")
+            if previous and len(summary.strip()) <= 50:
+                print(f"[Audio2] Lecture {i}: still too short, kept original.")
+                continue
         except AuthenticationRejected:
             raise
         except Exception as exc:
             # Provider and ffmpeg errors can contain signed URLs or course text.
             print(f"[Audio2] Lecture {i} failed ({type(exc).__name__})")
-            gaps[sid] = "转写或总结失败，等待重试"
+            if not previous:
+                gaps[sid] = "转写或总结失败，等待重试"
             errors += 1
             continue
         cache.notes[sid] = summary
@@ -149,14 +168,16 @@ def run_audio_semester(login, check_session):
         raise ValueError("Missing existing SMTP credentials or receiver")
     cache = SemesterCache(config.STUDENT_ID, course, config.SMTP_PASSWORD)
     cache.load()
+    repair = config.RUN_SELECTOR.endswith(":repair")
+    print(f"[Audio2] Loaded {len(cache.notes)} cached lecture(s), repair={repair}")
     model = Summarizer()
     try:
         client = ICourseClient(login())
         with tempfile.TemporaryDirectory() as directory:
-            downloader = AudioDownloader(directory, max_concurrent=1)
+            downloader = AudioDownloader(directory, max_concurrent=1, normalize_speech=repair)
             try:
                 export_course(client, course, cache, downloader, Transcriber(),
-                              model, Emailer(), check_session)
+                              model, Emailer(), check_session, repair=repair)
             finally:
                 downloader.shutdown()
                 client.vpn.session.close()

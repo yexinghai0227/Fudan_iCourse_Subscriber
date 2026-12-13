@@ -155,8 +155,9 @@ class AudioDownloader:
     """
 
     def __init__(self, audio_dir: str, max_concurrent: int = None,
-                 reporter=None):
+                 reporter=None, *, normalize_speech=False):
         self._dir = audio_dir
+        self._normalize_speech = normalize_speech
         self.max_concurrent = max_concurrent or config.VIDEO_DOWNLOAD_CONCURRENCY
         self._sem = threading.BoundedSemaphore(self.max_concurrent)
         # sub_id -> AudioHandle (ready) | _PendingSpawn (spawn in flight)
@@ -223,6 +224,8 @@ class AudioDownloader:
                     "-reconnect_delay_max", "5",
                     "-i", vpn_url,
                     "-vn",
+                    *(["-af", "highpass=f=75,dynaudnorm=f=250:g=15:m=30"]
+                      if self._normalize_speech else []),
                     "-ar", "16000",
                     "-ac", "1",
                     "-f", "f32le",

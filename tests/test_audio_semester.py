@@ -22,6 +22,7 @@ from src.runtime import config
 class AccountRouting(TestCase):
     def test_selector(self):
         ids = "101, 102，103\n104"
+        self.assertEqual(audio.select_course("audio2:2:repair", ids), "102")
         for i in range(1, 5):
             self.assertEqual(audio.select_course(f"audio2:{i}", ids), str(100 + i))
         for selector, raw in [("audio2:0", ids), ("audio2:5", ids), ("audio2:2", ""),
@@ -75,6 +76,7 @@ class AccountRouting(TestCase):
             client.return_value.get_course_detail.side_effect = lambda cid: {
                 "title": "课" + cid, "lectures": [lecture(1), lecture(2)]}
             asr.return_value.transcribe_tail.return_value = ("录音", [])
+            asr.return_value.duration_seconds = 60
             ai.return_value.summarize.side_effect = lambda title, _: (title + "笔记", "model")
             for i in range(1, 5):
                 with patch.object(config, "RUN_SELECTOR", f"audio2:{i}"):
@@ -98,6 +100,7 @@ class SemesterExport(TestCase):
         self.client.get_course_detail.return_value = {"title": "中文课程", "lectures": self.rows}
         self.cache = Mock(notes={}, sent=None)
         self.asr = Mock()
+        self.asr.duration_seconds = 60
         self.asr.transcribe_tail.return_value = ("这是录音", [])
         self.model = Mock()
         self.model.summarize.return_value = ("### 知识点\n课堂内容", "model")
@@ -105,9 +108,38 @@ class SemesterExport(TestCase):
         self.mail.send_markdown.return_value = True
         self.downloader = Mock()
 
-    def export(self):
+    def export(self, repair=False):
         audio.export_course(self.client, "102", self.cache, self.downloader, self.asr,
-                            self.model, self.mail, Mock())
+                            self.model, self.mail, Mock(), repair=repair)
+
+    def test_sparse_audio_and_silence_markers_do_not_spend_quota(self):
+        self.asr.duration_seconds = 9729
+        self.asr.transcribe_tail.return_value = ("啊" + "[注意：从 5 分钟处起未检测到语音。]" * 30, [])
+        with self.assertRaisesRegex(RuntimeError, "No usable"):
+            self.export(repair=True)
+        self.model.summarize.assert_not_called()
+        self.mail.send_markdown.assert_not_called()
+
+    def test_repair_short_notes_without_losing_good_notes(self):
+        self.rows[:] = [lecture(1), lecture(2)]
+        self.cache.notes = {"1": "完整" * 300, "2": "很短"}
+        self.export()
+        self.asr.transcribe_tail.assert_not_called()
+        self.asr.duration_seconds = 9000
+        self.export(repair=True)
+        self.assertEqual(self.cache.notes["2"], "很短")
+        self.mail.send_markdown.assert_called_once()
+        self.asr.transcribe_tail.return_value = ("语音内容" * 500, [])
+        self.model.summarize.return_value = ("改进" * 100, "model")
+        self.export(repair=True)
+        self.assertEqual(self.cache.notes, {"1": "完整" * 300, "2": "改进" * 100})
+        self.assertEqual(self.mail.send_markdown.call_count, 2)
+        self.model.summarize.assert_called_once()
+
+    def test_api_diagnostics_only_emit_categories(self):
+        from src.ai.summarizer import api_failure_category
+        self.assertEqual(api_failure_category(Exception("insufficient_quota: private")), "quota")
+        self.assertEqual(api_failure_category(Exception("private")), "unclassified")
 
     def test_semester_order_dedup_no_ppt_and_no_resend(self):
         self.rows.append(lecture(4))
