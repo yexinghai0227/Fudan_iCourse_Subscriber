@@ -16,13 +16,24 @@ from src.runtime import config
 from src.runtime.scheduler import AudioDownloader
 
 
+TARGET = re.compile(r"audio2:([0-9a-f]{16}):(all|\d{4}-\d{2}-\d{2}(?:\+\d{4}-\d{2}-\d{2})*)")
+
+
 def select_course(selector, raw_ids):
     match = re.fullmatch(r"audio2:([1-9][0-9]{0,3})(?::repair)?", selector)
-    if not match:
+    target = TARGET.fullmatch(selector)
+    if not match and not target:
         raise ValueError("Use audio2:1, audio2:2, ... in Single Run")
     ids = [s.strip() for s in re.split(r"[,，\r\n]+", raw_ids.strip())]
     if not all(re.fullmatch("[0-9]+", s) for s in ids) or len(set(ids)) != len(ids):
         raise ValueError("AUDIO_ONLY_COURSE_IDS_2 must contain distinct numeric course IDs")
+    if target:
+        # Resolve against the allowlist even if the user reordered it. Keep
+        # literal course IDs out of the public workflow input.
+        found = [s for s in ids if hashlib.sha256(s.encode()).hexdigest()[:16] == target[1]]
+        if len(found) != 1:
+            raise ValueError("Target course not uniquely matched in AUDIO_ONLY_COURSE_IDS_2")
+        return found[0]
     index = int(match[1]) - 1
     if index >= len(ids):
         raise ValueError("Course position exceeds AUDIO_ONLY_COURSE_IDS_2 length")
@@ -52,7 +63,7 @@ def render_markdown(title, rows, notes, gaps):
         sid = row["sub_id"]
         subtitle = " ".join(row["sub_title"].split())
         label = subtitle if row["date"] in subtitle else f"{row['date']} {subtitle}".strip()
-        if sid not in notes:
+        if sid in gaps:
             missing.append(f"- {label}（{gaps[sid]}）")
             continue
         number = len(toc) + 1
@@ -97,16 +108,45 @@ def transcribe(client, course, sid, downloader, asr):
             downloader.release(sid)
 
 
+def alternate_audio(client, course, sid, asr):
+    """Try a second published camera recording if the first has no usable speech."""
+    videos = client.get_sub_info(course, sid).get("video_list")
+    if not isinstance(videos, dict):
+        return None
+    urls = list(dict.fromkeys(
+        v["preview_url"] for v in videos.values()
+        if isinstance(v, dict) and isinstance(v.get("preview_url"), str)
+        and v["preview_url"].endswith(".mp4")
+    ))
+    for url in urls[1:3]:
+        print("[Audio2] Trying another available recording.")
+        stream, headers = client.get_stream_params(client.sign_video_url(url))
+        try:
+            text, _ = asr.transcribe_url(stream, http_headers=headers)
+        except (NoAudioStreamError, TimeoutError):
+            continue
+        if sum(c.isalnum() for c in text) >= 300 and not sparse_speech(text, asr.duration_seconds):
+            return text
+    return None
+
+
 def export_course(client, course, cache, downloader, asr, model, mail, check_session,
-                  *, repair=False):
+                  *, repair=False, scope=None):
     detail = client.get_course_detail(course)
     title = " ".join((detail.get("title") or "课程").split())
     rows = ordered_lectures(detail["lectures"])
+    if scope and scope != "all":
+        dates = set(scope.split("+"))
+        if not dates.issubset({row["date"] for row in rows}):
+            raise ValueError("Requested dates missing from course calendar")
+        # Retain the existing semester notes, omit unrelated calendar gaps.
+        rows = [r for r in rows if r["date"] in dates or r["sub_id"] in cache.notes]
+    improved = 0
     gaps, errors = {}, 0
     for i, row in enumerate(rows, 1):
         sid = row["sub_id"]
         previous = cache.notes.get(sid)
-        if previous and not (repair and len(previous.strip()) <= 50):
+        if previous and scope != "all" and not (repair and len(previous.strip()) <= 50):
             continue
         if not row["has_playback"]:
             if not previous:
@@ -116,6 +156,8 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
         check_session(client)
         try:
             text, reason = transcribe(client, course, sid, downloader, asr)
+            if not text and scope == "all":
+                text = alternate_audio(client, course, sid, asr)
             if not text:
                 if not previous:
                     gaps[sid] = reason
@@ -125,8 +167,10 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
             summary, _ = model.summarize(title, text)
             if not summary.strip():
                 raise ValueError("Empty note")
-            if previous and len(summary.strip()) <= 50:
+            if (previous or scope == "all") and len(summary.strip()) <= 50:
                 print(f"[Audio2] Lecture {i}: still too short, kept original.")
+                if not previous:
+                    gaps[sid] = "笔记内容不足"
                 continue
         except AuthenticationRejected:
             raise
@@ -138,12 +182,19 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
             errors += 1
             continue
         cache.notes[sid] = summary
+        improved += 1
         cache.save()
 
+    if scope == "all":
+        for row in rows:
+            if len(cache.notes.get(row["sub_id"], "").strip()) <= 50:
+                gaps.setdefault(row["sub_id"], "录音中可识别的语音过少")
     count = len(rows) - len(gaps)
     print(f"[Audio2] Notes: {count}/{len(rows)}, unavailable: {len(gaps)}, errors: {errors}")
     if not count:
         raise RuntimeError("No usable audio notes. No email sent. Check playback access.")
+    if scope and not improved and (errors or gaps):
+        raise RuntimeError(f"No requested notes improved ({errors} errors). Original notes preserved.")
     document = render_markdown(title, rows, cache.notes, gaps)
     digest = hashlib.sha256(document.encode()).hexdigest()
     if digest != cache.sent:
@@ -168,7 +219,9 @@ def run_audio_semester(login, check_session):
         raise ValueError("Missing existing SMTP credentials or receiver")
     cache = SemesterCache(config.STUDENT_ID, course, config.SMTP_PASSWORD)
     cache.load()
-    repair = config.RUN_SELECTOR.endswith(":repair")
+    target = TARGET.fullmatch(config.RUN_SELECTOR)
+    scope = target[2] if target else None
+    repair = config.RUN_SELECTOR.endswith(":repair") or scope == "all"
     print(f"[Audio2] Loaded {len(cache.notes)} cached lecture(s), repair={repair}")
     model = Summarizer()
     try:
@@ -177,7 +230,7 @@ def run_audio_semester(login, check_session):
             downloader = AudioDownloader(directory, max_concurrent=1, normalize_speech=repair)
             try:
                 export_course(client, course, cache, downloader, Transcriber(),
-                              model, Emailer(), check_session, repair=repair)
+                              model, Emailer(), check_session, repair=repair, scope=scope)
             finally:
                 downloader.shutdown()
                 client.vpn.session.close()

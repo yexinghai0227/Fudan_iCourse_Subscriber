@@ -20,6 +20,15 @@ from src.runtime import config
 
 
 class AccountRouting(TestCase):
+    def test_target_must_match_allowlist_regardless_of_order(self):
+        import hashlib
+        key = hashlib.sha256(b"102").hexdigest()[:16]
+        for scope in ("all", "2026-09-01+2026-09-03"):
+            selector = f"audio2:{key}:{scope}"
+            self.assertEqual(audio.select_course(selector, "101,103,102"), "102")
+            with self.assertRaises(ValueError):
+                audio.select_course(selector, "101,103")
+
     def test_selector(self):
         ids = "101, 102，103\n104"
         self.assertEqual(audio.select_course("audio2:2:repair", ids), "102")
@@ -108,9 +117,44 @@ class SemesterExport(TestCase):
         self.mail.send_markdown.return_value = True
         self.downloader = Mock()
 
-    def export(self, repair=False):
+    def export(self, repair=False, scope=None):
         audio.export_course(self.client, "102", self.cache, self.downloader, self.asr,
-                            self.model, self.mail, Mock(), repair=repair)
+                            self.model, self.mail, Mock(), repair=repair, scope=scope)
+
+    def test_only_two_requested_dates_are_transcribed(self):
+        self.cache.notes = {"2": "历史笔记"}
+        self.export(scope="2026-09-01+2026-09-03")
+        self.assertEqual([call.args[2] for call in self.downloader.schedule.call_args_list], ["1", "3"])
+        _, body, count, gaps = self.mail.send_markdown.call_args.args
+        self.assertIn("历史笔记", body)
+        self.assertNotIn("09-04", body)
+        self.assertEqual((count, gaps), (3, 0))
+
+    def test_full_retry_revisits_cached_notes_and_tries_another_camera(self):
+        self.rows[:] = [lecture(1), lecture(2)]
+        self.cache.notes = {"1": "旧" * 60, "2": "短"}
+        self.client = Mock()
+        self.client.get_course_detail.return_value = {"title": "课程", "lectures": self.rows}
+        self.client.get_sub_info.return_value = {"video_list": {
+            "a": {"preview_url": "a.mp4"}, "b": {"preview_url": "b.mp4"}}}
+        self.client.get_stream_params.return_value = ("stream", "headers")
+        self.asr.transcribe_tail.return_value = ("", [])
+        self.asr.transcribe_url.side_effect = [("新录音" * 200, []), ("", [])]
+        self.model.summarize.return_value = ("新笔记" * 50, "model")
+        self.export(repair=True, scope="all")
+        self.assertEqual(self.asr.transcribe_tail.call_count, 2)
+        self.assertEqual(self.cache.notes["2"], "短")
+        self.assertEqual(self.mail.send_markdown.call_args.args[2:], (1, 1))
+        self.assertNotIn("短", self.mail.send_markdown.call_args.args[1])
+
+    def test_failed_full_retry_preserves_cache_and_sends_nothing(self):
+        self.rows[:] = [lecture(1)]
+        self.cache.notes = {"1": "短"}
+        self.model.summarize.return_value = ("太短", "model")
+        with self.assertRaises(RuntimeError):
+            self.export(repair=True, scope="all")
+        self.assertEqual(self.cache.notes, {"1": "短"})
+        self.mail.send_markdown.assert_not_called()
 
     def test_sparse_audio_and_silence_markers_do_not_spend_quota(self):
         self.asr.duration_seconds = 9729
