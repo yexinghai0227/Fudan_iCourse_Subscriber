@@ -10,6 +10,7 @@ from collections import OrderedDict
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
+from email.message import EmailMessage
 from html import escape
 from email.utils import formataddr
 from urllib.parse import quote
@@ -407,16 +408,40 @@ class Emailer:
         if cid_images:
             print(f"[Emailer] Embedded {len(cid_images)} LaTeX images as CID")
 
+        return self._deliver(msg)
+
+    def send_markdown(self, title: str, markdown_text: str, count: int,
+                      missing: int) -> bool:
+        """One UTF-8 semester attachment. Never render notes into HTML or images."""
+        if not markdown_text.strip() or count < 1:
+            raise ValueError("Cannot send an empty semester")
+        title = " ".join(title.split()) or "课程"
+        filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title)[:70].strip(". ") or "课程"
+        msg = EmailMessage()
+        msg["Subject"] = f"[FiCS] {title} · 学期笔记（{count} 讲）"
+        msg["From"] = formataddr(("iCourse Subscriber", self.sender))
+        msg["To"] = self.receiver
+        body = f"附件为《{title}》按日期合并的录音复习笔记，共 {count} 讲。"
+        if missing:
+            body += f"另有 {missing} 讲尚未整理，详见附件中的待补清单。"
+        msg.set_content(body)
+        msg.add_attachment(markdown_text.encode("utf-8"), maintype="text",
+                           subtype="markdown", filename=f"{filename}.md",
+                           params={"charset": "utf-8"})
+        return self._deliver(msg, log_label=f"semester Markdown ({count} lectures)")
+
+    def _deliver(self, msg, log_label=None):
         # Retry with exponential backoff
         for attempt in range(3):
             try:
-                with smtplib.SMTP_SSL(self.host, self.port) as server:
+                with smtplib.SMTP_SSL(self.host, self.port, timeout=90) as server:
                     server.login(self.sender, self.password)
                     server.sendmail(self.sender, self.receiver, msg.as_string())
-                print(f"[Emailer] Sent: {subject}")
+                print(f"[Emailer] Sent: {log_label or msg['Subject']}")
                 return True
             except Exception as e:
-                print(f"[Emailer] Attempt {attempt + 1}/3 failed: {e}")
+                detail = type(e).__name__ if log_label else str(e)
+                print(f"[Emailer] Attempt {attempt + 1}/3 failed: {detail}")
                 if attempt < 2:
                     time.sleep(2 ** attempt)
 

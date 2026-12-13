@@ -298,6 +298,10 @@ def _crawl_semester_catalog(client: ICourseClient, db: Database,
 
 def run():
     """Single execution of the full pipeline."""
+    if config.AUDIO_ONLY_2:
+        from src.pipeline.audio_semester import run_audio_semester
+        return run_audio_semester(login_with_retry, _check_session)
+
     reporter = Reporter()
     reporter.run_header()
 

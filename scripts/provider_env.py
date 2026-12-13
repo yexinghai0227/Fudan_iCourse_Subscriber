@@ -41,7 +41,11 @@ def main():
 
     # The workflows already pass SECRETS_CONTEXT here. Export the separate
     # login password without changing UISPSW, which also encrypts the DB.
-    emitted: set[str] = {"UIS_LOGIN_PASSWORD", "UIS_TOTP_SECRET"}
+    if (os.environ.get("GITHUB_WORKFLOW") == "Single Run"
+            and os.environ.get("COURSE_IDS", "").strip().lower().startswith("audio2:")):
+        emitted = {"STUID_2", "UISPSW_2", "UIS_TOTP_SECRET_2", "AUDIO_ONLY_COURSE_IDS_2"}
+    else:
+        emitted = {"UIS_LOGIN_PASSWORD", "UIS_TOTP_SECRET"}
     for name in sorted(emitted):
         value = lookup.get(name)
         if value:

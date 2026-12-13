@@ -1,11 +1,17 @@
 import os
 
-STUDENT_ID = os.environ.get("StuId", "")
-# UISPsw/UISPSW remains the database encryption password after a password
-# rotation. Override only the live login credential, preserving old shards.
-PASSWORD = os.environ.get("UIS_LOGIN_PASSWORD") or os.environ.get("UISPsw", "")
-
-TOTP_SECRET = os.environ.get("UIS_TOTP_SECRET", "").strip()
+RUN_SELECTOR = os.environ.get("COURSE_IDS", "").strip().lower()
+AUDIO_ONLY_2 = RUN_SELECTOR.startswith("audio2:")
+if AUDIO_ONLY_2:
+    # Fail closed. A missing second credential must never use the first account.
+    STUDENT_ID = os.environ.get("STUID_2", "").strip()
+    PASSWORD = os.environ.get("UISPSW_2", "")
+    TOTP_SECRET = os.environ.get("UIS_TOTP_SECRET_2", "").strip()
+else:
+    STUDENT_ID = os.environ.get("StuId", "")
+    # Keep the legacy database password independent of the live login password.
+    PASSWORD = os.environ.get("UIS_LOGIN_PASSWORD") or os.environ.get("UISPsw", "")
+    TOTP_SECRET = os.environ.get("UIS_TOTP_SECRET", "").strip()
 
 WEBVPN_BASE = "https://webvpn.fudan.edu.cn"
 IDP_BASE = "https://id.fudan.edu.cn"
