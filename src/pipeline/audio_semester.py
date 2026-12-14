@@ -16,7 +16,7 @@ from src.runtime import config
 from src.runtime.scheduler import AudioDownloader
 
 
-TARGET = re.compile(r"audio2:([0-9a-f]{16}):(probe|all|(?:excerpt:)?\d{4}-\d{2}-\d{2}(?:\+\d{4}-\d{2}-\d{2})*)")
+TARGET = re.compile(r"audio2:([0-9a-f]{16}):(probe|all|left|(?:excerpt:)?\d{4}-\d{2}-\d{2}(?:\+\d{4}-\d{2}-\d{2})*)")
 
 
 def select_course(selector, raw_ids):
@@ -140,7 +140,7 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
     local = bool(scope and scope.startswith("excerpt:"))
     if local:
         scope = scope.removeprefix("excerpt:")
-    if scope and scope != "all":
+    if scope and scope not in ("left", "all"):
         dates = set(scope.split("+"))
         if not dates.issubset({row["date"] for row in rows}):
             raise ValueError("Requested dates missing from course calendar")
@@ -160,7 +160,7 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
         print(f"[Audio2] Processing lecture {i}/{len(rows)}")
         check_session(client)
         try:
-            timed = [] if local else None
+            timed = [] if local or scope == "left" else None
             text, reason = transcribe(client, course, sid, downloader, asr, segments=timed)
             if not text and scope == "all":
                 text = alternate_audio(client, course, sid, asr)
@@ -175,10 +175,17 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
                 summary = extract_notes(timed)
                 print(f"[Audio2] Local extract: {len(summary)} chars")
             else:
-                summary, _ = model.summarize(title, text)
+                try:
+                    summary, _ = model.summarize(title, text)
+                except RuntimeError:
+                    if scope != "left" or not timed:
+                        raise
+                    from src.ai.audio_excerpt import extract_notes
+                    print("[Audio2] Model unavailable. Using local timestamped extracts.")
+                    summary = extract_notes(timed)
             if not summary.strip():
                 raise ValueError("Empty note")
-            if (previous or scope == "all") and len(summary.strip()) <= 50:
+            if (previous or scope in ("all", "left")) and len(summary.strip()) <= 50:
                 print(f"[Audio2] Lecture {i}: still too short, kept original.")
                 if not previous:
                     gaps[sid] = "笔记内容不足"
@@ -196,7 +203,7 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
         improved += 1
         cache.save()
 
-    if scope == "all":
+    if scope in ("all", "left"):
         for row in rows:
             if len(cache.notes.get(row["sub_id"], "").strip()) <= 50:
                 gaps.setdefault(row["sub_id"], "录音中可识别的语音过少")
@@ -232,7 +239,7 @@ def run_audio_semester(login, check_session):
     cache.load()
     target = TARGET.fullmatch(config.RUN_SELECTOR)
     scope = target[2] if target else None
-    repair = config.RUN_SELECTOR.endswith(":repair") or scope == "all"
+    repair = config.RUN_SELECTOR.endswith(":repair") or scope in ("all", "left")
     print(f"[Audio2] Loaded {len(cache.notes)} cached lecture(s), repair={repair}")
     model = None if scope and (scope.startswith("excerpt:") or scope == "probe") else Summarizer()
     try:
@@ -245,7 +252,9 @@ def run_audio_semester(login, check_session):
             finally:
                 client.vpn.session.close()
         with tempfile.TemporaryDirectory() as directory:
-            downloader = AudioDownloader(directory, max_concurrent=1, normalize_speech=repair)
+            downloader = AudioDownloader(directory, max_concurrent=1,
+                                         normalize_speech=repair and scope != "left",
+                                         left_only=scope == "left")
             try:
                 export_course(client, course, cache, downloader, Transcriber(),
                               model, Emailer(), check_session, repair=repair, scope=scope)

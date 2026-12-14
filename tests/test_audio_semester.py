@@ -128,6 +128,7 @@ class SemesterExport(TestCase):
         _, body, count, gaps = self.mail.send_markdown.call_args.args
         self.assertIn("历史笔记", body)
         self.assertNotIn("09-04", body)
+        self.assertEqual((count, gaps), (3, 0))
 
     def test_extract_two_lectures_offline_and_merge_without_other_dates(self):
         self.cache.notes = {"2": "已有笔记"}
@@ -142,7 +143,21 @@ class SemesterExport(TestCase):
         self.assertEqual(body.count("录音重点摘编"), 2)
         self.assertIn("已有笔记", body)
         self.assertNotIn("09-04", body)
-        self.assertEqual((count, gaps), (3, 0))
+
+    def test_left_channel_repair_does_not_resubmit_good_notes(self):
+        self.rows[:] = [lecture(1), lecture(2), lecture(3)]
+        self.cache.notes = {"1": "旧" * 60, "2": "短"}
+        self.model.summarize.return_value = ("恢复的讲义" * 80, "model")
+        self.export(repair=True, scope="left")
+        self.assertEqual([c.args[2] for c in self.downloader.schedule.call_args_list], ["2", "3"])
+        self.assertEqual(self.mail.send_markdown.call_args.args[2:], (3, 0))
+        self.assertEqual(self.cache.notes["1"], "旧" * 60)
+
+    def test_channel_filter_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(audio.AudioDownloader(d).filter_args, [])
+            self.assertEqual(audio.AudioDownloader(d, left_only=True).filter_args,
+                             ["-af", "pan=mono|c0=c0"])
 
     def test_full_retry_revisits_cached_notes_and_tries_another_camera(self):
         self.rows[:] = [lecture(1), lecture(2)]
