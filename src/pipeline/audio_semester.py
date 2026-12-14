@@ -16,7 +16,7 @@ from src.runtime import config
 from src.runtime.scheduler import AudioDownloader
 
 
-TARGET = re.compile(r"audio2:([0-9a-f]{16}):(probe|all|\d{4}-\d{2}-\d{2}(?:\+\d{4}-\d{2}-\d{2})*)")
+TARGET = re.compile(r"audio2:([0-9a-f]{16}):(probe|all|(?:excerpt:)?\d{4}-\d{2}-\d{2}(?:\+\d{4}-\d{2}-\d{2})*)")
 
 
 def select_course(selector, raw_ids):
@@ -82,7 +82,7 @@ def sparse_speech(text, duration):
     return duration >= 1800 and sum(c.isalnum() for c in speech) < 300
 
 
-def transcribe(client, course, sid, downloader, asr):
+def transcribe(client, course, sid, downloader, asr, *, segments=None):
     """Refresh the stream on retry. Never send partial or empty text to the model."""
     for attempt in range(2):
         try:
@@ -92,12 +92,14 @@ def transcribe(client, course, sid, downloader, asr):
                 if attempt:
                     return None, "未取得可用录音"
                 continue
-            text, _ = asr.transcribe_tail(handle.path, handle.process, handle.stderr_chunks)
+            text, timed = asr.transcribe_tail(handle.path, handle.process, handle.stderr_chunks)
             if not text.strip():
                 return None, "未识别到语音"
             if sparse_speech(text, asr.duration_seconds):
                 print("[Audio2] Too little speech for a long recording. Skipping AI.")
                 return None, "录音中可识别的语音过少"
+            if segments is not None:
+                segments.extend(timed)
             return text, None
         except NoAudioStreamError:
             return None, "录播没有音轨"
@@ -135,6 +137,9 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
     detail = client.get_course_detail(course)
     title = " ".join((detail.get("title") or "课程").split())
     rows = ordered_lectures(detail["lectures"])
+    local = bool(scope and scope.startswith("excerpt:"))
+    if local:
+        scope = scope.removeprefix("excerpt:")
     if scope and scope != "all":
         dates = set(scope.split("+"))
         if not dates.issubset({row["date"] for row in rows}):
@@ -155,7 +160,8 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
         print(f"[Audio2] Processing lecture {i}/{len(rows)}")
         check_session(client)
         try:
-            text, reason = transcribe(client, course, sid, downloader, asr)
+            timed = [] if local else None
+            text, reason = transcribe(client, course, sid, downloader, asr, segments=timed)
             if not text and scope == "all":
                 text = alternate_audio(client, course, sid, asr)
             if not text:
@@ -164,7 +170,12 @@ def export_course(client, course, cache, downloader, asr, model, mail, check_ses
                 else:
                     print(f"[Audio2] Lecture {i}: no improvement, kept original.")
                 continue
-            summary, _ = model.summarize(title, text)
+            if local:
+                from src.ai.audio_excerpt import extract_notes
+                summary = extract_notes(timed)
+                print(f"[Audio2] Local extract: {len(summary)} chars")
+            else:
+                summary, _ = model.summarize(title, text)
             if not summary.strip():
                 raise ValueError("Empty note")
             if (previous or scope == "all") and len(summary.strip()) <= 50:
@@ -223,7 +234,7 @@ def run_audio_semester(login, check_session):
     scope = target[2] if target else None
     repair = config.RUN_SELECTOR.endswith(":repair") or scope == "all"
     print(f"[Audio2] Loaded {len(cache.notes)} cached lecture(s), repair={repair}")
-    model = Summarizer()
+    model = None if scope and (scope.startswith("excerpt:") or scope == "probe") else Summarizer()
     try:
         client = ICourseClient(login())
         if scope == "probe":

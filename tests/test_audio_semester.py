@@ -128,6 +128,20 @@ class SemesterExport(TestCase):
         _, body, count, gaps = self.mail.send_markdown.call_args.args
         self.assertIn("历史笔记", body)
         self.assertNotIn("09-04", body)
+
+    def test_extract_two_lectures_offline_and_merge_without_other_dates(self):
+        self.cache.notes = {"2": "已有笔记"}
+        segs = [{"start_ms": i * 30000, "text": f"第{i}节的关键问题是如何理解这一概念的含义和特点"}
+                for i in range(160)]
+        self.asr.transcribe_tail.return_value = ("完整录音", segs)
+        self.export(scope="excerpt:2026-09-01+2026-09-03")
+        self.model.summarize.assert_not_called()
+        self.assertEqual(self.asr.transcribe_tail.call_count, 2)
+        _, body, count, gaps = self.mail.send_markdown.call_args.args
+        self.assertEqual((count, gaps), (3, 0))
+        self.assertEqual(body.count("录音重点摘编"), 2)
+        self.assertIn("已有笔记", body)
+        self.assertNotIn("09-04", body)
         self.assertEqual((count, gaps), (3, 0))
 
     def test_full_retry_revisits_cached_notes_and_tries_another_camera(self):
