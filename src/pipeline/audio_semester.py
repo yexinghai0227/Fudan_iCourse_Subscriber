@@ -16,11 +16,13 @@ from src.runtime import config
 from src.runtime.scheduler import AudioDownloader
 
 
-TARGET = re.compile(r"audio2:([0-9a-f]{16}):(probe|all|left|(?:excerpt:)?\d{4}-\d{2}-\d{2}(?:\+\d{4}-\d{2}-\d{2})*)")
+DATES = r"(?:excerpt:)?\d{4}-\d{2}-\d{2}(?:\+\d{4}-\d{2}-\d{2})*"
+TARGET = re.compile(rf"audio2:([0-9a-f]{{16}}):(probe|all|left|{DATES})")
+POSITION = re.compile(rf"audio2:([1-9][0-9]{{0,3}})(?::(repair|probe|left|{DATES}))?")
 
 
 def select_course(selector, raw_ids):
-    match = re.fullmatch(r"audio2:([1-9][0-9]{0,3})(?::repair)?", selector)
+    match = POSITION.fullmatch(selector)
     target = TARGET.fullmatch(selector)
     if not match and not target:
         raise ValueError("Use audio2:1, audio2:2, ... in Single Run")
@@ -237,9 +239,11 @@ def run_audio_semester(login, check_session):
         raise ValueError("Missing existing SMTP credentials or receiver")
     cache = SemesterCache(config.STUDENT_ID, course, config.SMTP_PASSWORD)
     cache.load()
-    target = TARGET.fullmatch(config.RUN_SELECTOR)
-    scope = target[2] if target else None
-    repair = config.RUN_SELECTOR.endswith(":repair") or scope in ("all", "left")
+    target = TARGET.fullmatch(config.RUN_SELECTOR) or POSITION.fullmatch(config.RUN_SELECTOR)
+    scope = target[2]
+    repair = scope in ("repair", "all", "left")
+    if scope == "repair":
+        scope = None
     print(f"[Audio2] Loaded {len(cache.notes)} cached lecture(s), repair={repair}")
     model = None if scope and (scope.startswith("excerpt:") or scope == "probe") else Summarizer()
     try:

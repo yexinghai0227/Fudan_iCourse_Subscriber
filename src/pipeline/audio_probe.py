@@ -33,7 +33,8 @@ def probe_track(client, source):
         samples = np.frombuffer(data, dtype="<f4").reshape(-1, channels)
         mix = np.column_stack((samples, samples.mean(axis=1)))
         rms = 10 * np.log10(np.maximum(1e-12, (mix ** 2).mean(axis=0)))
-        print(f"[Probe] RMS dBFS channels then mono: {np.round(rms, 1).tolist()}")
+        levels = [round(float(level), 1) for level in rms]
+        print(f"[Probe] RMS dBFS channels then mono: {levels}")
 
 
 def inspect_audio(client, course, rows, check_session):

@@ -32,6 +32,10 @@ class AccountRouting(TestCase):
     def test_selector(self):
         ids = "101, 102，103\n104"
         self.assertEqual(audio.select_course("audio2:2:repair", ids), "102")
+        for mode in ("probe", "left", "excerpt:2026-09-01+2026-09-02"):
+            selector = f"audio2:2:{mode}"
+            self.assertEqual(audio.select_course(selector, ids), "102")
+            self.assertEqual(audio.POSITION.fullmatch(selector)[2], mode)
         for i in range(1, 5):
             self.assertEqual(audio.select_course(f"audio2:{i}", ids), str(100 + i))
         for selector, raw in [("audio2:0", ids), ("audio2:5", ids), ("audio2:2", ""),
