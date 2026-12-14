@@ -16,7 +16,7 @@ from src.runtime import config
 from src.runtime.scheduler import AudioDownloader
 
 
-TARGET = re.compile(r"audio2:([0-9a-f]{16}):(all|\d{4}-\d{2}-\d{2}(?:\+\d{4}-\d{2}-\d{2})*)")
+TARGET = re.compile(r"audio2:([0-9a-f]{16}):(probe|all|\d{4}-\d{2}-\d{2}(?:\+\d{4}-\d{2}-\d{2})*)")
 
 
 def select_course(selector, raw_ids):
@@ -226,6 +226,13 @@ def run_audio_semester(login, check_session):
     model = Summarizer()
     try:
         client = ICourseClient(login())
+        if scope == "probe":
+            from src.pipeline.audio_probe import inspect_audio
+            try:
+                rows = ordered_lectures(client.get_course_detail(course)["lectures"])
+                return inspect_audio(client, course, rows, check_session)
+            finally:
+                client.vpn.session.close()
         with tempfile.TemporaryDirectory() as directory:
             downloader = AudioDownloader(directory, max_concurrent=1, normalize_speech=repair)
             try:
