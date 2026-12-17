@@ -118,6 +118,16 @@ def run_primary_semester(login, check_session, drive):
     cutoff, courses, mode = parse_selector(config.RUN_SELECTOR)
     uri = Path(config.DB_PATH).resolve().as_uri() + "?mode=ro"
     client = ICourseClient(login())
+    if mode == "audit":
+        model = Summarizer()
+        if "modelscope" in model._clients:
+            try:
+                ids = [m.id for m in model._clients["modelscope"].models.list().data]
+                print("[Semester] Chat candidates", [name for name in ids
+                      if re.fullmatch(r"[a-zA-Z0-9./_-]+", name)
+                      and re.search("qwen|deepseek|glm|minimax|kimi|gpt-oss", name, re.I)][:80])
+            except Exception as exc:
+                print("[Semester] Model listing unavailable", type(exc).__name__)
     plans = []
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
@@ -131,6 +141,16 @@ def run_primary_semester(login, check_session, drive):
             for row in rows:
                 print(f"[Semester] #{index} {row['date']} {state(row)} "
                       f"{row.get('error_stage') or '-'}")
+                if mode == "audit" and state(row) in ("transcript", "playback"):
+                    sid = row["sub_id"]
+                    pages, size = conn.execute(
+                        "SELECT count(*), sum(length(text)) FROM ppt_pages "
+                        "WHERE sub_id=? AND ocr_status='done' AND length(text)>0", (sid,)
+                    ).fetchone()
+                    segments = client.get_transcript_segments(sid) or []
+                    end = segments[-1]["end_ms"] // 1000 if segments else 0
+                    print(f"[Semester] {row['date']} stored={row.get('speech')} pages={pages} "
+                          f"ocr_chars={size} segments={len(segments)} end_sec={end}")
     if mode == "send":
         db = Database()
         with closing(db.conn):
