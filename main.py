@@ -302,6 +302,10 @@ def run():
         from src.pipeline.audio_semester import run_audio_semester
         return run_audio_semester(login_with_retry, _check_session)
 
+    if config.RUN_SELECTOR.startswith("semester1:"):
+        from src.pipeline.primary_semester import run_primary_semester
+        return run_primary_semester(login_with_retry, _check_session, _drive_lectures)
+
     reporter = Reporter()
     reporter.run_header()
 
