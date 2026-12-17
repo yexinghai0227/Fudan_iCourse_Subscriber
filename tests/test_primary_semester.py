@@ -48,6 +48,19 @@ class SemesterTests(unittest.TestCase):
         self.assertFalse(semester.deliver(self.db, mail, "course", self.rows(), self.cutoff))
         self.assertIsNone(self.db.get_lecture("4")["emailed_at"])
 
+    def test_slides_do_not_mark_audio_done(self):
+        self.db.insert_lecture("4", "7", "2026-12-17第4-5节", self.cutoff)
+        self.db.update_error("4", "no_video", "pending")
+        mail, model = MagicMock(), MagicMock()
+        model.summarize.return_value = ("笔记正文", "model")
+        pages = [dict(page_num=n, text=str(n) * 400, created_sec=n) for n in range(10)]
+        with patch.object(self.db, "get_done_ppt_pages", return_value=pages):
+            self.assertTrue(semester.deliver(self.db, mail, "course", self.rows(), self.cutoff, model))
+        self.assertIn("课件整理", mail.send_markdown.call_args.args[1])
+        row = self.db.get_lecture("4")
+        for field in ("emailed_at", "summary", "processed_at"):
+            self.assertIsNone(row[field])
+
     @patch.object(semester, "Summarizer")
     @patch.object(semester, "Transcriber")
     @patch.object(semester, "Scheduler")

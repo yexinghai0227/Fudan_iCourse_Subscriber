@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import date
 from pathlib import Path
 
+from src.ai import bucketer
 from src.ai.summarizer import Summarizer
 from src.ai.transcriber import Transcriber
 from src.api.emailer import Emailer
@@ -59,7 +60,23 @@ def state(row):
     return "playback" if row["has_playback"] else "unlisted"
 
 
-def deliver(db, mail, title, rows, cutoff):
+def slide_note(db, sid, title, model):
+    """Export only. Never let a slide-only note suppress future audio processing."""
+    pages = db.get_done_ppt_pages(sid)
+    if len(pages) < 5 or sum(len(p["text"].strip()) for p in pages) < 1500:
+        return None
+    content, _ = bucketer.assemble("", None, pages)
+    prompt = ("本讲仅有课件截图识别文字，未取得录音。仅据可辨认的课件整理详细复习笔记，"
+              "保留概念、公式、步骤和示例。不要推测教师口述或补写无法辨认的内容。\n")
+    try:
+        summary, used = model.summarize(title, prompt + content)
+    except RuntimeError:
+        return None
+    print(f"[Semester] Slide notes from {len(pages)} pages via {used}, {len(summary)} chars")
+    return "> **课件整理**　导出时录音暂不可用，本讲仅依据课堂投影片整理，不含口头讲解。\n\n" + summary
+
+
+def deliver(db, mail, title, rows, cutoff, model=None):
     """Send only a complete set of recorded lectures, marking new notes after SMTP."""
     included = [row for row in rows if state(row) != "unlisted"]
     notes, unsent = {}, []
@@ -67,6 +84,13 @@ def deliver(db, mail, title, rows, cutoff):
         sid = row["sub_id"]
         saved = db.get_lecture(sid) or {}
         if not (saved.get("summary") or "").strip():
+            if (model and row["date"] == cutoff and saved.get("error_stage") == "no_video"
+                    and not saved.get("transcript")):
+                note = slide_note(db, sid, title, model)
+                if note:
+                    notes[sid] = note
+                    print(f"[Semester] {row['date']} slides only, recording still pending")
+                    continue
             print(f"[Semester] Missing {row['date']} ({saved.get('error_stage') or 'empty'})")
             continue
         notes[sid] = saved["summary"]
@@ -79,7 +103,7 @@ def deliver(db, mail, title, rows, cutoff):
     if not mail.send_markdown(title, document, len(notes), 0):
         return False
     db.mark_emailed_batch(unsent)
-    print(f"[Semester] Delivered {len(notes)} lectures, {len(unsent)} newly mailed")
+    print(f"[Semester] Delivered {len(notes)} lectures, {len(unsent)} newly marked sent")
     return True
 
 
@@ -96,17 +120,27 @@ def export(client, db, drive, plans, cutoff):
                 raise ValueError("Lecture ID belongs to a different course")
             queue.append((course, detail["title"], row))
     print(f"[Semester] Backfill {len(queue)} lectures")
+    model = None
     if queue:
+        model = Summarizer()
+        # Limit extra ModelScope choices to this manual export. Some listed
+        # models return HTTP 400 when no inference provider is serving them.
+        for provider in model.providers:
+            if provider["name"] == "modelscope":
+                choices = ["Qwen/Qwen4-35B-A3B", "Qwen/Qwen3.8-27B",
+                           "deepseek-ai/DeepSeek-V4.1-Flash-1214", "Qwen/Qwen3.5-27B",
+                           "MiniMax/MiniMax-M3", "ZhipuAI/GLM-4.7-Flash"]
+                provider["models"] = list(dict.fromkeys(choices + provider["models"]))
         reporter = Reporter()
         scheduler = Scheduler(reporter=reporter)
         try:
-            drive(client, db, scheduler, Transcriber(), Summarizer(), reporter, queue, [])
+            drive(client, db, scheduler, Transcriber(), model, reporter, queue, [])
         finally:
             scheduler.shutdown()
     incomplete = []
     for index, (_, detail, rows) in enumerate(plans, 1):
         print(f"[Semester] Export #{index}")
-        if not deliver(db, mail, detail["title"], rows, cutoff):
+        if not deliver(db, mail, detail["title"], rows, cutoff, model):
             incomplete.append(index)
     if incomplete:
         raise RuntimeError(f"Withheld incomplete or undelivered exports {incomplete}")
@@ -118,16 +152,6 @@ def run_primary_semester(login, check_session, drive):
     cutoff, courses, mode = parse_selector(config.RUN_SELECTOR)
     uri = Path(config.DB_PATH).resolve().as_uri() + "?mode=ro"
     client = ICourseClient(login())
-    if mode == "audit":
-        model = Summarizer()
-        if "modelscope" in model._clients:
-            try:
-                ids = [m.id for m in model._clients["modelscope"].models.list().data]
-                print("[Semester] Chat candidates", [name for name in ids
-                      if re.fullmatch(r"[a-zA-Z0-9./_-]+", name)
-                      and re.search("qwen|deepseek|glm|minimax|kimi|gpt-oss", name, re.I)][:80])
-            except Exception as exc:
-                print("[Semester] Model listing unavailable", type(exc).__name__)
     plans = []
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
