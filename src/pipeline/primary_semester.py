@@ -6,15 +6,21 @@ from contextlib import closing
 from datetime import date
 from pathlib import Path
 
+from src.ai.summarizer import Summarizer
+from src.ai.transcriber import Transcriber
+from src.api.emailer import Emailer
 from src.api.icourse import ICourseClient, _extract_date_from_sub
-from src.pipeline.audio_semester import ordered_lectures
+from src.data.database import Database
+from src.pipeline.audio_semester import ordered_lectures, render_markdown
 from src.runtime import config
+from src.runtime.reporter import Reporter
+from src.runtime.scheduler import Scheduler
 
 
 def parse_selector(selector):
-    match = re.fullmatch(r"semester1:(\d{4}-\d{2}-\d{2}):([0-9]+(?:,[0-9]+)*):(audit)", selector)
+    match = re.fullmatch(r"semester1:(\d{4}-\d{2}-\d{2}):([0-9]+(?:,[0-9]+)*):(audit|send)", selector)
     if not match:
-        raise ValueError("Expected semester1:YYYY-MM-DD:course_ids:audit")
+        raise ValueError("Expected semester1:YYYY-MM-DD:course_ids:audit or :send")
     return date.fromisoformat(match[1]).isoformat(), list(dict.fromkeys(match[2].split(","))), match[3]
 
 
@@ -53,12 +59,66 @@ def state(row):
     return "playback" if row["has_playback"] else "unlisted"
 
 
+def deliver(db, mail, title, rows, cutoff):
+    """Send only a complete set of recorded lectures, marking new notes after SMTP."""
+    included = [row for row in rows if state(row) != "unlisted"]
+    notes, unsent = {}, []
+    for row in included:
+        sid = row["sub_id"]
+        saved = db.get_lecture(sid) or {}
+        if not (saved.get("summary") or "").strip():
+            print(f"[Semester] Missing {row['date']} ({saved.get('error_stage') or 'empty'})")
+            continue
+        notes[sid] = saved["summary"]
+        if not saved.get("emailed_at"):
+            unsent.append(sid)
+    if not notes or len(notes) != len(included):
+        return False
+    document = render_markdown(title, included, notes, {},
+                               description=f"课堂笔记 · 截至 {cutoff}")
+    if not mail.send_markdown(title, document, len(notes), 0):
+        return False
+    db.mark_emailed_batch(unsent)
+    print(f"[Semester] Delivered {len(notes)} lectures, {len(unsent)} newly mailed")
+    return True
+
+
+def export(client, db, drive, plans, cutoff):
+    mail = Emailer()
+    queue = []
+    for course, detail, rows in plans:
+        for row in rows:
+            if state(row) not in ("transcript", "playback"):
+                continue
+            db.upsert_course(course, detail["title"], detail["teacher"])
+            db.insert_lecture(row["sub_id"], course, row["sub_title"], row["date"])
+            if db.get_lecture(row["sub_id"])["course_id"] != course:
+                raise ValueError("Lecture ID belongs to a different course")
+            queue.append((course, detail["title"], row))
+    print(f"[Semester] Backfill {len(queue)} lectures")
+    if queue:
+        reporter = Reporter()
+        scheduler = Scheduler(reporter=reporter)
+        try:
+            drive(client, db, scheduler, Transcriber(), Summarizer(), reporter, queue, [])
+        finally:
+            scheduler.shutdown()
+    incomplete = []
+    for index, (_, detail, rows) in enumerate(plans, 1):
+        print(f"[Semester] Export #{index}")
+        if not deliver(db, mail, detail["title"], rows, cutoff):
+            incomplete.append(index)
+    if incomplete:
+        raise RuntimeError(f"Withheld incomplete or undelivered exports {incomplete}")
+
+
 def run_primary_semester(login, check_session, drive):
     if os.getenv("GITHUB_WORKFLOW") != "Single Run" or config.AUDIO_ONLY_2:
         raise RuntimeError("Only available via Single Run on account one")
     cutoff, courses, mode = parse_selector(config.RUN_SELECTOR)
     uri = Path(config.DB_PATH).resolve().as_uri() + "?mode=ro"
     client = ICourseClient(login())
+    plans = []
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         for index, course in enumerate(courses, 1):
@@ -67,6 +127,11 @@ def run_primary_semester(login, check_session, drive):
             if not detail["lectures"]:
                 raise RuntimeError(f"Empty iCourse listing for course #{index}")
             rows = plan(conn, course, detail["lectures"], cutoff)
+            plans.append((course, detail, rows))
             for row in rows:
                 print(f"[Semester] #{index} {row['date']} {state(row)} "
                       f"{row.get('error_stage') or '-'}")
+    if mode == "send":
+        db = Database()
+        with closing(db.conn):
+            export(client, db, drive, plans, cutoff)

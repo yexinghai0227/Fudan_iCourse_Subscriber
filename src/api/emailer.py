@@ -421,7 +421,7 @@ class Emailer:
         msg["Subject"] = f"[FiCS] {title} · 学期笔记（{count} 讲）"
         msg["From"] = formataddr(("iCourse Subscriber", self.sender))
         msg["To"] = self.receiver
-        body = f"附件为《{title}》按日期合并的录音复习笔记，共 {count} 讲。"
+        body = f"附件为《{title}》按日期合并的课堂笔记，共 {count} 讲。"
         if missing:
             body += f"另有 {missing} 讲尚未整理，详见附件中的待补清单。"
         msg.set_content(body)

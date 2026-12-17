@@ -59,7 +59,7 @@ def ordered_lectures(rows):
     return list({r["sub_id"]: r for r in sorted(slots.values(), key=order)}.values())
 
 
-def render_markdown(title, rows, notes, gaps):
+def render_markdown(title, rows, notes, gaps, *, description="课堂录音整理"):
     toc, body, missing = [], [], []
     for row in rows:
         sid = row["sub_id"]
@@ -72,7 +72,7 @@ def render_markdown(title, rows, notes, gaps):
         heading = f"第 {number} 讲 · {label}"
         toc.append(f"- [{heading}](#lecture-{number})")
         body.append(f'<a id="lecture-{number}"></a>\n\n## {heading}\n\n{notes[sid].strip()}')
-    parts = [f"# {title}", f"课堂录音整理 · 已收录 {len(toc)} 讲", "## 目录", "\n".join(toc)]
+    parts = [f"# {title}", f"{description} · 已收录 {len(toc)} 讲", "## 目录", "\n".join(toc)]
     if missing:
         parts.extend(["## 待补清单", "\n".join(missing)])
     return "\n\n".join(parts + body) + "\n"
